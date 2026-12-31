@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>My price tracker</title>
+<style>
+:root{color-scheme:light dark;--bg:#f4f5f7;--card:#fff;--line:#d9dce1;--accent:#2563eb}
+@media(prefers-color-scheme:dark){:root{--bg:#111317;--card:#1b1e24;--line:#333843;--accent:#3b82f6}}
+body{font-family:system-ui,sans-serif;background:var(--bg);max-width:600px;margin:auto;padding:16px}
+section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:16px}
+h2{font-size:1.1rem;margin-top:0}
+input{width:100%;box-sizing:border-box;padding:11px;margin:4px 0 10px;border:1px solid var(--line);border-radius:8px;font-size:1rem}
+button{padding:10px 16px;border:0;border-radius:8px;background:var(--accent);color:#fff;font-size:1rem}
+li{margin-bottom:8px;word-break:break-all}
+table{width:100%;border-collapse:collapse}
+td{padding:6px 0;border-top:1px solid var(--line)}
+td:last-child{text-align:right}
+#msg{position:sticky;bottom:0;background:var(--card);padding:8px;font-weight:600}
+</style>
+</head>
+<body>
+<h1>My price tracker</h1>
+
+<section>
+  <h2>1. Connect to GitHub</h2>
+  <label>Username<input id="owner"></label>
+  <label>Repository<input id="repo" value="price-tracker"></label>
+  <label>GitHub token<input id="token" type="password" autocomplete="off"></label>
+  <button id="connect">Connect</button>
+</section>
+
+<section>
+  <h2>2. Products</h2>
+  <label>Flipkart product link<input id="link" type="url" placeholder="https://www.flipkart.com/..."></label>
+  <button id="add">Add product</button>
+  <ul id="products"></ul>
+</section>
+
+<section>
+  <h2>3. WhatsApp alerts</h2>
+  <label>Phone with country code<input id="phone" placeholder="+91XXXXXXXXXX"></label>
+  <label>CallMeBot API key<input id="key" type="password" autocomplete="off"></label>
+  <button id="save">Save securely</button>
+  <button id="testmsg">Send test WhatsApp</button>
+</section>
+
+<section>
+  <h2>4. Run and view files</h2>
+  <button id="check">Check prices now</button>
+  <ul id="files"></ul>
+</section>
+
+<p id="msg" role="status"></p>
+<h2>Price history</h2>
+<div id="history">Loading…</div>
+
+<script src="https://cdn.jsdelivr.net/npm/libsodium@0.7.13/dist/modules/libsodium.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/libsodium-wrappers@0.7.13/dist/modules/libsodium-wrappers.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+function fileLinks(){
+  const repo=`https://github.com/${$("owner").value.trim()}/${$("repo").value.trim()}`,ul=$("files");
+  ul.textContent="";
+  for(const [name,path] of [["Tracker code","blob/main/tracker.py"],["Price reader","blob/main/test_price.py"],
+    ["Product list","blob/main/products.txt"],["Price record","blob/main/prices.csv"],
+    ["Schedule","blob/main/.github/workflows/track.yml"],["Run logs","actions"]])
+    add(add(ul,"li"),"a",name).href=`${repo}/${path}`;
+}
+if(location.hostname.endsWith(".github.io")){
+  $("owner").value=location.hostname.split(".")[0];
+  $("repo").value=location.pathname.split("/")[1]||"price-tracker";
+}
+function add(parent,tag,text){
+  const el=document.createElement(tag);el.textContent=text||"";parent.append(el);return el;
+}
+async function api(path,method="GET",body){
+  const r=await fetch(`https://api.github.com/repos/${$("owner").value.trim()}/${$("repo").value.trim()}/${path}`,{
+    method,cache:"no-store",body:body&&JSON.stringify(body),
+    headers:{Authorization:`Bearer ${$("token").value.trim()}`,Accept:"application/vnd.github+json"}});
+  if(!r.ok) throw new Error(`GitHub said ${r.status}. Check the username, repository and token permissions.`);
+  const t=await r.text();return t?JSON.parse(t):{};
+}
+async function run(task){
+  $("msg").textContent="Working…";
+  try{$("msg").textContent=await task()}catch(e){$("msg").textContent=e.message}
+}
+async function readList(){
+  const f=await api("contents/products.txt");
+  const links=atob(f.content.replace(/\n/g,"")).split("\n").map(s=>s.trim()).filter(s=>s.startsWith("http"));
+  return {links,sha:f.sha};
+}
+function show(links){
+  const ul=$("products");ul.textContent="";
+  for(const url of links){
+    const li=add(ul,"li",url+" "),b=add(li,"button","Remove");
+    b.onclick=()=>run(()=>change(l=>l.filter(x=>x!==url),"Removed."));
+  }
+}
+async function change(edit,done){
+  const {links,sha}=await readList(),next=edit(links);
+  await api("contents/products.txt","PUT",{message:"Update products",sha,content:btoa(next.join("\n")+"\n")});
+  show(next);return done;
+}
+$("connect").onclick=()=>run(async()=>{show((await readList()).links);return "Connected."});
+$("add").onclick=()=>run(async()=>{
+  const u=new URL($("link").value.trim());
+  if(u.protocol!=="https:"||!/(^|\.)flipkart\.com$/.test(u.hostname)) throw new Error("Paste a Flipkart link.");
+  const done=await change(l=>[...new Set([...l,u.href])],"Product added.");
+  $("link").value="";return done;
+});
+async function setSecret(name,value,pk){
+  const s=window.sodium;
+  const sealed=s.crypto_box_seal(s.from_string(value),s.from_base64(pk.key,s.base64_variants.ORIGINAL));
+  await api(`actions/secrets/${name}`,"PUT",{key_id:pk.key_id,encrypted_value:s.to_base64(sealed,s.base64_variants.ORIGINAL)});
+}
+$("save").onclick=()=>run(async()=>{
+  const phone=$("phone").value.replace(/\s/g,""),key=$("key").value.trim();
+  if(!/^\+\d{10,15}$/.test(phone)||!key) throw new Error("Enter your phone (+91...) and API key.");
+  await window.sodium.ready;
+  const pk=await api("actions/secrets/public-key");
+  await setSecret("WA_PHONE",phone,pk);await setSecret("WA_APIKEY",key,pk);
+  $("key").value="";return "WhatsApp details saved in GitHub Secrets.";
+});
+
+async function start(test,done){
+  await api("actions/workflows/track.yml/dispatches","POST",{ref:"main",inputs:{send_test:test}});
+  return done;
+}
+$("testmsg").onclick=()=>run(()=>start(true,"Test requested. WhatsApp should arrive shortly; if not, check Run logs."));
+$("check").onclick=()=>run(()=>start(false,"Check started. Reload in a few minutes to see the price."));
+$("owner").oninput=$("repo").oninput=fileLinks;
+fileLinks();
+
+function parse(text){
+  const rows=[[]];let cell="",q=false;
+  for(let i=0;i<text.length;i++){
+    const c=text[i];
+    if(q){ if(c==='"'){ if(text[i+1]==='"'){cell+='"';i++}else q=false } else cell+=c }
+    else if(c==='"') q=true;
+    else if(c===","){rows.at(-1).push(cell);cell=""}
+    else if(c==="\n"){rows.at(-1).push(cell);cell="";rows.push([])}
+    else if(c!=="\r") cell+=c;
+  }
+  return rows.slice(1).filter(r=>r.length===4);
+}
+fetch("prices.csv",{cache:"no-store"})
+  .then(r=>{if(!r.ok)throw 0;return r.text()})
+  .then(text=>{
+    const items={},box=$("history");
+    for(const r of parse(text)) (items[r[1]]??=[]).push(r);
+    box.textContent="";
+    for(const [url,rows] of Object.entries(items)){
+      const s=add(box,"section"),last=rows.at(-1);
+      add(add(s,"h2"),"a",last[2]).href=url;
+      add(s,"p",`Now ₹${last[3]} · Lowest ₹${Math.min(...rows.map(r=>+r[3]))}`);
+      const t=add(s,"table");
+      for(const r of rows.slice(-12).reverse()){
+        const tr=add(t,"tr");add(tr,"td",r[0]);add(tr,"td","₹"+r[3]);
+      }
+    }
+  })
+  .catch(()=>$("history").textContent="No prices recorded yet.");
+</script>
+</body>
+</html>
